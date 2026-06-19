@@ -17640,7 +17640,14 @@ class GatewayRunner:
             _content_delivered = bool(
                 _sc and getattr(_sc, "final_content_delivered", False)
             )
-            if not _is_empty_sentinel and (_streamed or _previewed or _content_delivered):
+            # Only suppress the normal final send when the final content is
+            # confirmed delivered.  ``final_response_sent`` can be true while
+            # ``final_content_delivered`` is false when the streaming path has
+            # produced/attempted a final update but the adapter did not confirm
+            # the full message reached the platform (for example after a
+            # Telegram edit/flood-control failure).  Suppressing on ``_streamed``
+            # alone leaves users with a truncated preview and no fallback send.
+            if not _is_empty_sentinel and (_previewed or _content_delivered):
                 logger.info(
                     "Suppressing normal final send for session %s: final delivery already confirmed (streamed=%s previewed=%s content_delivered=%s).",
                     session_key or "?",
