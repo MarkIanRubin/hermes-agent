@@ -154,11 +154,11 @@ def _notif_log_failure(what: str, exc: BaseException) -> None:
     print(f"[tui_gateway] {what}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
-def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwargs) -> None:
-    """message.start + _run_prompt_submit for a claimed (running=True) turn; releases on failure."""
+def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwargs) -> bool:
+    """Return admission so rejected notifications remain retryable."""
     try:
         _emit("message.start", sid)
-        _run_prompt_submit(rid, sid, session, text, **kwargs)
+        return _run_prompt_submit(rid, sid, session, text, **kwargs)
     except Exception as exc:
         _notif_log_failure(what, exc)
         _notif_release_turn(session)
@@ -397,19 +397,76 @@ def _notif_poll_kanban(sid: str, session: dict) -> None:
         _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch), "kanban notification dispatch failed")
 
 
-def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> None:
-    """Run the claimed (running=True) agent turn for one notification event."""
-    from tools.async_delegation import claim_event_delivery, complete_event_delivery, release_event_delivery
-    if (claim := claim_event_delivery(evt, "tui-poller")) is None:
-        return
-    kwargs = ({"display_kind": "async_delegation_complete", "display_metadata": _async_delegation_display_metadata(evt)}
-              if evt.get("type") == "async_delegation" else {})
+@contextlib.contextmanager
+def _notif_delivery_home(session):
+    # Poller threads and post-turn drains have no turn-scoped ContextVars. The launch
+    # profile's ledger treats a missing row as legacy, so consulting it replays named
+    # profiles' results forever and acknowledgements silently update zero rows.
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tui_gateway.server import _session_home
+    token = set_hermes_home_override(_session_home(session))
     try:
-        _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, text, "notification poller dispatch failed", **kwargs)
-    except Exception:
-        release_event_delivery(evt, claim)
-        return
-    complete_event_delivery(evt, claim)
+        yield
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _notif_delegation_pending(session, evt):
+    from tools.async_delegation import get_durable_delegation, is_interim_delegation_event, mark_completion_delivered
+    import json
+    if is_interim_delegation_event(evt):
+        return True  # warning identity is separate from the batch's final receipt
+    delegation_id = str(evt.get("delegation_id") or "")
+    # Repair the old wrong-profile ack gap from already-loaded durable history.
+    # An interim warning never counts as acceptance of the consolidated result.
+    with session["history_lock"]:
+        accepted = False
+        for message in session.get("history", []):
+            if message.get("display_kind") != "async_delegation_complete":
+                continue
+            metadata = message.get("display_metadata") or {}
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except ValueError:
+                    continue
+            if (delegation_id and isinstance(metadata, dict) and metadata.get("delegation_id") == delegation_id
+                    and str(message.get("content") or "").startswith((
+                        "[ASYNC DELEGATION COMPLETE —", "[ASYNC DELEGATION BATCH COMPLETE —"))):
+                accepted = True
+                break
+    with _notif_delivery_home(session):
+        if accepted:
+            mark_completion_delivered(delegation_id)
+            return False
+        row = get_durable_delegation(delegation_id)
+    return row is None or row["delivery_state"] == "pending"
+
+
+def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> bool:
+    """False means delivery failed before admission and the caller must requeue."""
+    from tools.async_delegation import claim_event_delivery, complete_event_delivery, release_event_delivery
+    with _notif_delivery_home(session):
+        if (claim := claim_event_delivery(evt, "tui-poller")) is None:
+            _notif_release_turn(session)
+            return True
+        kwargs = ({"display_kind": "async_delegation_complete", "display_metadata": _async_delegation_display_metadata(evt)}
+                  if evt.get("type") == "async_delegation" else {})
+        try:
+            started = _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, text,
+                                    "notification poller dispatch failed", **kwargs)
+        except Exception:
+            _notif_release_turn(session)
+            release_event_delivery(evt, claim)
+            return False
+        if not started:
+            from tools.async_delegation import defer_completion_delivery
+            _notif_release_turn(session)
+            if claim and evt.get("type") == "async_delegation":
+                defer_completion_delivery(str(evt.get("delegation_id") or ""), claim)
+            return False
+        complete_event_delivery(evt, claim)
+        return True
 
 
 def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, completions=None, *, owned=False) -> bool:
@@ -438,6 +495,8 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
         else:
             logger.debug("Dropping unowned %s notification during shutdown drain (origin=%r key=%r)", evt_type, origin, key)
         return True
+    if is_delegation and not _notif_delegation_pending(session, evt):
+        return True  # no status, running flag, or model wake for an acknowledged replay
     if evt_type == "completion" and registry.is_completion_consumed(evt.get("session_id", "")):
         return True
     text = fmt(evt)
@@ -461,7 +520,10 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
             return False
         time.sleep(0.25)  # back off: the re-queued event keeps the queue non-empty, else this loop spins at 100% CPU
         return True
-    _notif_dispatch_event(sid, session, evt, text)
+    if _notif_dispatch_event(sid, session, evt, text) is False:
+        (deferred.append if deferred is not None else queue.put)(evt)
+        if deferred is None:
+            time.sleep(0.25)
     return True
 
 
