@@ -116,3 +116,28 @@ def test_failed_admission_retries_without_losing_results_or_interim_failures(tmp
     assert "Needs investigation" in calls[0]
     assert "Genuine result" in calls[1]
     assert not sess["running"]
+
+
+def test_unseen_safe_session_still_receives_failure_and_final_completion(tmp_path, monkeypatch):
+    safe_profile = tmp_path / "safe-profile"
+    final = seed(safe_profile, "deleg-safe")
+    warning = {**final, "task_failure_notice": True,
+               "results": [{"task_index": 0, "status": "failed", "error": "Needs investigation"}]}
+    registry = SimpleNamespace(completion_queue=queue.Queue())
+    submitted = []
+    monkeypatch.setattr(server, "_emit", lambda *a: None)
+
+    def submit(rid, sid, sess, text, **kwargs):
+        submitted.append(text)
+        sess["running"] = False
+        return True
+
+    monkeypatch.setattr(server, "_run_prompt_submit", submit)
+    with home(tmp_path / "launch"):
+        server._notif_handle_ready("safe", session(safe_profile), [warning, final], set(), registry,
+                                   format_process_notification, None, owned=True)
+    assert len(submitted) == 2
+    assert "Needs investigation" in submitted[0]
+    assert "Genuine result" in submitted[1]
+    with home(safe_profile):
+        assert ad.get_durable_delegation(final["delegation_id"])["delivery_state"] == "delivered"
